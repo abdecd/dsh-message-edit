@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { foldSurface, Session, SessionLogOffset } from '@deepseek-ai/dsh-session'
+import { sessionFormatCatalog } from '@deepseek-ai/dsh-session-format-catalog'
+import { SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
+import { foldSurface } from '@deepseek-ai/dsh-session-store'
 import * as messageEdit from '../index.mjs'
 
 test('retry resolves the durable event mapping rather than a rendered turn position', () => {
@@ -58,8 +60,7 @@ test('fork preserves the committed worktree directory without changing workspace
   }
   messageEdit.apply({
     effect: fn => fn(),
-    webServer: { register: entry => { routeHandler = entry.handler } },
-    connection: { requestRejection: () => undefined },
+    webServer: { register: entry => { assert.equal(entry.auth, 'required'); routeHandler = entry.handler } },
     agents: {
       get: () => sourceAgent,
       create: async options => {
@@ -106,7 +107,7 @@ test('fork preserves the committed worktree directory without changing workspace
     'current directory boundary must follow reconstructed rows')
 })
 
-test('retry preserves the inherited cut when forking a seeded source', async () => {
+for (const action of ['retry', 'reroll', 'edit']) test(`${action} preserves the inherited cut and queues exactly one new input`, async () => {
   const user = {
     id: 'user-1',
     role: 'user',
@@ -130,6 +131,7 @@ test('retry preserves the inherited cut when forking a seeded source', async () 
   let routeHandler
   let created
   const followups = []
+  const original = structuredClone(events)
   const sourceSession = {
     id: 'source',
     header: { id: 'source', version: 4, createdAt: 1, cwd: '/tmp', isSeeded: true, delegationDepth: 0 },
@@ -137,6 +139,7 @@ test('retry preserves the inherited cut when forking a seeded source', async () 
   }
   const sourceAgent = {
     session: sourceSession,
+    model: { current: () => ({ provider: 'selected-provider', model: 'selected-model', reasoningEffort: 'high' }) },
     options: { provider: 'provider', model: 'model' },
     runMaintenance: async fn => fn(sourceAgent),
   }
@@ -151,8 +154,7 @@ test('retry preserves the inherited cut when forking a seeded source', async () 
   }
   const ctx = {
     effect: fn => fn(),
-    webServer: { register: entry => { routeHandler = entry.handler } },
-    connection: { requestRejection: () => undefined },
+    webServer: { register: entry => { assert.equal(entry.auth, 'required'); routeHandler = entry.handler } },
     agents: {
       get: () => sourceAgent,
       create: async options => {
@@ -177,8 +179,9 @@ test('retry preserves the inherited cut when forking a seeded source', async () 
     headers: { host: '127.0.0.1' },
     on(event, listener) {
       if (event === 'data') listener(Buffer.from(JSON.stringify({
-        action: 'retry', sessionId: 'source', turn: 1, cascade: 'truncate',
-        route: { provider: 'selected-provider', model: 'selected-model', reasoningEffort: 'high' },
+        action, sessionId: 'source', turn: 1, cascade: 'truncate',
+        eventSeq: 3, blockIndex: 0, text: 'edited',
+        route: action === 'reroll' ? undefined : { provider: 'selected-provider', model: 'selected-model', reasoningEffort: 'high' },
       })))
       if (event === 'end') queueMicrotask(listener)
     },
@@ -202,21 +205,30 @@ test('retry preserves the inherited cut when forking a seeded source', async () 
   assert.equal(created.seed[1].data.inherited, true)
   assert.equal(created.seed[1].seq, created.inheritedEventCount)
   assert.equal(created.seed.some(event => event.type === 'agent/inbox/spliced'), false)
-  const reconstructed = Session.create('child', created.seed, {
-    id: 'child', version: 4, createdAt: 2, parentSession: 'source', isSeeded: true, delegationDepth: 0,
-  }, SessionLogOffset(created.inheritedEventCount))
+  const header = {
+    id: 'child', version: SESSION_FORMAT_VERSION, createdAt: 2, parentSession: 'source', isSeeded: true, delegationDepth: 0,
+  }
+  const restore = sessionFormatCatalog.createRestore(
+    sessionFormatCatalog.encodeCurrentHeader(header, created.inheritedEventCount),
+    { recovery: 'strict', validation: 'current' },
+  )
+  for (const event of created.seed) restore.decodeRow(sessionFormatCatalog.encodeCurrentEvent(event))
+  const reconstructed = restore.finish()
+  const own = reconstructed.events.slice(reconstructed.inheritedEventCount)
   assert.equal(reconstructed.inheritedEventCount, 1)
-  assert.equal(reconstructed.ownEvents()[0].type, 'session/end-seed')
-  const selections = reconstructed.snapshotEvents().filter(event => event.type === 'model/selection')
+  assert.equal(own[0].type, 'session/end-seed')
+  const selections = reconstructed.events.filter(event => event.type === 'model/selection')
   assert.equal(selections.length, 2, 'Keep inherited selection but supersede it in the child suffix')
   assert.deepEqual(selections.at(-1).data, {
     provider: 'selected-provider', model: 'selected-model', reasoningEffort: 'high',
   })
-  assert.ok(reconstructed.ownEvents().includes(selections.at(-1)), 'New selection must survive persistence as a child-owned event')
+  assert.ok(own.includes(selections.at(-1)), 'New selection must survive persistence as a child-owned event')
 
   assert.equal(created.seed.find(event => event.type === 'message-edit/version')?.ignorable, true)
   assert.equal(followups.length, 1)
-  assert.equal(followups[0].content[0].text, 'hello')
+  assert.equal(followups[0].content[0].text, action === 'edit' ? 'edited' : 'hello')
+  assert.notEqual(followups[0].id, user.id)
+  assert.deepEqual(events, original)
   assert.equal(childSession.events.length, 0)
 })
 
@@ -252,7 +264,8 @@ test('timeline handles multi-generation lineage with inherited version events', 
   const child1Events = [
     ...rootEvents,
     {
-      type: 'message-edit/version',
+      type: 'plugin:message-edit/version',
+      ignorable: true,
       seq: 4,
       time: 2010,
       data: {
@@ -309,9 +322,6 @@ test('timeline handles multi-generation lineage with inherited version events', 
     effect: (fn) => fn(),
     webServer: {
       register: (entry) => { routeHandler = entry.handler },
-    },
-    connection: {
-      requestRejection: () => undefined,
     },
     sessionQuery: {
       traceSession: async (sessionId) => {
@@ -445,7 +455,6 @@ test('defensive recovery when inheritedEventCount is zero on multi-generation ch
   const ctx = {
     effect: (fn) => fn(),
     webServer: { register: (entry) => { routeHandler = entry.handler } },
-    connection: { requestRejection: () => undefined },
     sessionQuery: {
       traceSession: async (sessionId) => {
         const records = [
@@ -531,7 +540,6 @@ test('rejects session when it genuinely has multiple own version events matching
   const ctx = {
     effect: (fn) => fn(),
     webServer: { register: (entry) => { routeHandler = entry.handler } },
-    connection: { requestRejection: () => undefined },
     sessionQuery: {
       traceSession: async (sessionId) => {
         const records = [
@@ -636,7 +644,6 @@ test('timeline correctly identifies compaction node and extracts clean summary t
   const ctx = {
     effect: (fn) => fn(),
     webServer: { register: (entry) => { routeHandler = entry.handler } },
-    connection: { requestRejection: () => undefined },
     sessionQuery: {
       traceSession: async () => ({
         complete: true,
@@ -757,8 +764,7 @@ test('fork correctly handles compaction nodes and properly shadows prior surface
 
   const ctx = {
     effect: fn => fn(),
-    webServer: { register: entry => { routeHandler = entry.handler } },
-    connection: { requestRejection: () => undefined },
+    webServer: { register: entry => { assert.equal(entry.auth, 'required'); routeHandler = entry.handler } },
     agents: {
       get: () => sourceAgent,
       create: async options => {
@@ -907,8 +913,7 @@ test('edit operation on compaction node updates summary and rebuilds compaction'
 
   const ctx = {
     effect: fn => fn(),
-    webServer: { register: entry => { routeHandler = entry.handler } },
-    connection: { requestRejection: () => undefined },
+    webServer: { register: entry => { assert.equal(entry.auth, 'required'); routeHandler = entry.handler } },
     agents: {
       get: () => sourceAgent,
       create: async options => {
@@ -1068,8 +1073,7 @@ test('compaction replacement includes intermediate system messages in sourceEven
 
   const ctx = {
     effect: fn => fn(),
-    webServer: { register: entry => { routeHandler = entry.handler } },
-    connection: { requestRejection: () => undefined },
+    webServer: { register: entry => { assert.equal(entry.auth, 'required'); routeHandler = entry.handler } },
     agents: {
       get: () => sourceAgent,
       create: async options => {
@@ -1218,8 +1222,7 @@ test('fork with compaction and intermediate system messages satisfies foldSurfac
 
   const ctx = {
     effect: fn => fn(),
-    webServer: { register: entry => { routeHandler = entry.handler } },
-    connection: { requestRejection: () => undefined },
+    webServer: { register: entry => { assert.equal(entry.auth, 'required'); routeHandler = entry.handler } },
     agents: {
       get: () => sourceAgent,
       create: async options => {
@@ -1336,13 +1339,12 @@ test('fork omits unedited head system prompt and old tools to allow target prese
 
   const ctx = {
     effect: fn => fn(),
-    webServer: { register: entry => { routeHandler = entry.handler } },
-    connection: { requestRejection: () => undefined },
+    webServer: { register: entry => { assert.equal(entry.auth, 'required'); routeHandler = entry.handler } },
     agents: {
       get: () => sourceAgent,
       create: async options => {
         created = options
-        if (options.setup) await options.setup({})
+        if (options.setup) await options.setup({ on(name) { assert.equal(name, 'agent/pre-step'); return () => {} } })
         return {
           agent: {
             session: childSession,
@@ -1512,8 +1514,7 @@ test('timeline and fork handle pruned tool results without duplicating them or c
 
   const ctx = {
     effect: fn => fn(),
-    webServer: { register: entry => { routeHandler = entry.handler } },
-    connection: { requestRejection: () => undefined },
+    webServer: { register: entry => { assert.equal(entry.auth, 'required'); routeHandler = entry.handler } },
     sessionQuery: {
       traceSession: async () => ({
         complete: true,
@@ -1687,8 +1688,7 @@ test("compaction checkpoint preserves sourceCommandId across fork and edit to av
 
   const ctx = {
     effect: fn => fn(),
-    webServer: { register: entry => { routeHandler = entry.handler } },
-    connection: { requestRejection: () => undefined },
+    webServer: { register: entry => { assert.equal(entry.auth, 'required'); routeHandler = entry.handler } },
     agents: {
       get: () => sourceAgent,
       create: async options => {
@@ -1794,7 +1794,6 @@ for (const [preset, mode, policy] of [
       messageEdit.apply({
         effect: fn => fn(),
         webServer: { register: entry => { handler = entry.handler } },
-        connection: { requestRejection: () => undefined },
         agents: {
           get: () => source,
           create: async options => {

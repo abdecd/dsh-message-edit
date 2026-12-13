@@ -1,5 +1,7 @@
 import { installModelSelection } from "@deepseek-ai/dsh-agent";
-import { SessionLogOffset, foldSurface } from "@deepseek-ai/dsh-session";
+import { currentSessionMessageProjections } from "@deepseek-ai/dsh-session-format-catalog/message-projections";
+import { foldSurface } from "@deepseek-ai/dsh-session-store";
+import { SessionLogOffset, SessionSeq, buildForkSeed } from "@deepseek-ai/dsh-session";
 import { createSystemMessage, createToolResultMessage } from "@deepseek-ai/dsh-llm";
 //#region src/shared.ts
 /** Same-origin endpoint owned by the Message Edit host plugin. */
@@ -340,9 +342,7 @@ function replayBoundary(events, turn) {
 	if (typeof userId !== "string") return turn.startSeq - 1;
 	const pending = events.findLast((event) => {
 		if (event.type !== "agent/inbox/spliced" || event.seq >= turn.startSeq) return false;
-		const data = event.data;
-		if (data?.target !== "next-turn" || !Array.isArray(data.inserted)) return false;
-		return data.inserted.some((message) => message?.id === userId);
+		return event.data.target === "next-turn" && event.data.inserted.some((message) => message.id === userId);
 	});
 	return pending?.seq === void 0 ? turn.startSeq - 1 : pending.seq - 1;
 }
@@ -465,8 +465,7 @@ function editPlan(operation, turns, events, fallback, preferred) {
 	}
 	manualTurnItems.push({
 		kind: "assistant",
-		assistant: assistantReplacement(event, operation.blockIndex, operation.text),
-		...event.data.stream === void 0 ? {} : { assistantStream: event.data.stream }
+		assistant: assistantReplacement(event, operation.blockIndex, operation.text)
 	});
 	return {
 		boundary: replayBoundary(events, turn),
@@ -701,7 +700,7 @@ function groupForkRowsToTurns(rows, route, events) {
 						...source.data.message,
 						content
 					},
-					...source.data.stream === void 0 ? {} : { assistantStream: source.data.stream },
+					...!unchanged || source.data.stream === void 0 ? {} : { assistantStream: source.data.stream },
 					...source.data.usage === void 0 ? {} : { assistantUsage: source.data.usage },
 					...source.data.interrupted === void 0 ? {} : { assistantInterrupted: source.data.interrupted }
 				});
@@ -927,17 +926,12 @@ function agentOptions(events, fallback, preferred) {
 		...maxTokens === void 0 ? {} : { maxTokens }
 	};
 }
-/** Install a one-agent selection so the first and every preserved follow-up
-* request use the same composer model/effort. */
+/** rc.1 derives the agent's choice from the durable selection projection. */
 function modelSelectionOf(route) {
-	if (route === void 0) return void 0;
 	return {
-		current: {
-			provider: route.provider,
-			model: route.model,
-			...route.reasoningEffort === void 0 ? {} : { reasoningEffort: route.reasoningEffort }
-		},
-		assembled: void 0
+		provider: route.provider,
+		model: route.model,
+		...route.reasoningEffort === void 0 ? {} : { reasoningEffort: route.reasoningEffort }
 	};
 }
 async function withSourceAgent(ctx, sessionId, operation) {
@@ -962,7 +956,7 @@ function inheritedSeed(source, boundary) {
 	const events = source.snapshotEvents();
 	const boundaryEvent = events[boundary];
 	if (boundary < 0 || boundaryEvent === void 0 || boundaryEvent.seq !== boundary) throw new Error("分支边界不是连续会话事件。");
-	return events.slice(0, boundary + 1);
+	return buildForkSeed(events, SessionSeq(boundary));
 }
 /** Build seed envelopes locally; Session construction performs canonical validation and freezing. */
 function appendLogSeedEvent(events, type, data, ignorable = false) {
@@ -986,7 +980,7 @@ function appendSurfaceSeedEvent(events, type, data, intent) {
 }
 /** The surface node holding the system prompt, when the seed already has one. */
 function systemHeadSeq(events) {
-	for (const seq of foldSurface(events).nodes) if ((events[seq] ?? events.find((candidate) => candidate.seq === seq))?.type === "system/message") return seq;
+	for (const seq of foldSurface(events, currentSessionMessageProjections).nodes) if ((events[seq] ?? events.find((candidate) => candidate.seq === seq))?.type === "system/message") return seq;
 }
 function appendManualTurn(events, manual, emittedCallIds, emittedResultCallIds = /* @__PURE__ */ new Set()) {
 	const { turn, items } = manual;
@@ -1121,7 +1115,7 @@ function appendManualTurn(events, manual, emittedCallIds, emittedResultCallIds =
 				userMessage.source = Object.freeze(nextSource);
 			}
 		}
-		const currentSurface = foldSurface(events);
+		const currentSurface = foldSurface(events, currentSessionMessageProjections);
 		const headSeq = currentSurface.nodes[0];
 		const firstIdx = (headSeq !== void 0 ? events[headSeq] ?? events.find((e) => e.seq === headSeq) : void 0)?.type === "system/message" ? 1 : 0;
 		const nodesToShadow = currentSurface.nodes.slice(firstIdx);
@@ -1183,7 +1177,6 @@ function versionSeed(source, plan, workingDirectory) {
 		if (event.type === "tool/call" && typeof event.data?.callId === "string") emittedCallIds.add(event.data.callId);
 		if (event.type === "tool/result" && typeof event.data?.message?.source?.callId === "string") emittedResultCallIds.add(event.data.message.source.callId);
 	}
-	if (plan.boundary >= 0) appendLogSeedEvent(events, "session/end-seed", { inherited: true });
 	const sourceEvents = source.snapshotEvents();
 	for (const type of [
 		"permission/preset",
@@ -1264,7 +1257,7 @@ function resolveSourceTitle(ctx, source, proposedTitle) {
 }
 async function createVersionAgent(ctx, source, childId, plan, options, route, title, cwd, presetOverride, workingDirectory) {
 	const seed = versionSeed(source, plan, workingDirectory);
-	if (route !== void 0) appendLogSeedEvent(seed, "model/selection", route, true);
+	appendLogSeedEvent(seed, "model/selection", modelSelectionOf(route));
 	const inheritedEventCount = plan.boundary >= 0 ? SessionLogOffset(plan.boundary + 1) : void 0;
 	if (title !== void 0 && (plan.boundary === -1 || plan.version.effect.operation === "fork")) appendLogSeedEvent(seed, "session/title", {
 		title,
@@ -1273,7 +1266,6 @@ async function createVersionAgent(ctx, source, childId, plan, options, route, ti
 	});
 	const presets = agentPresetService(ctx);
 	const presetId = presetOverride ?? sessionPreset(source);
-	const selection = modelSelectionOf(route);
 	let agentPreset;
 	let setup;
 	if (presetId !== void 0) {
@@ -1281,11 +1273,11 @@ async function createVersionAgent(ctx, source, childId, plan, options, route, ti
 		const resolved = (await presets.resolve(presetId)).id;
 		agentPreset = resolved;
 		setup = async (agentCtx) => {
-			if (selection !== void 0) installModelSelection(agentCtx, selection);
+			installModelSelection(agentCtx);
 			await presets.mount?.(agentCtx, resolved);
 		};
-	} else if (selection !== void 0) setup = (agentCtx) => {
-		installModelSelection(agentCtx, selection);
+	} else setup = (agentCtx) => {
+		installModelSelection(agentCtx);
 	};
 	const childCwd = cwd ?? source.header.cwd;
 	const child = await ctx.agents.create({
@@ -1355,9 +1347,10 @@ async function runOperation(ctx, operation) {
 			const targetCwd = operation.action === "fork" && operation.workspaceId !== void 0 && workspace?.id !== sourceProject?.id ? workspace?.path : void 0;
 			const hasCommittedDirectory = events.some((event) => event.type === "working-directory/change");
 			const childWorkingDirectory = targetCwd ?? (hasCommittedDirectory ? sourceWorkingDirectory(ctx, source.session, events) : void 0);
-			const plan = planOperation(operation, events, source.options, operation.route);
-			const options = agentOptions(events, source.options, operation.route);
-			const child = await createVersionAgent(ctx, source.session, childId, plan, options, operation.route, title, targetCwd, operation.action === "fork" ? operation.agentPreset : void 0, childWorkingDirectory);
+			const route = operation.route ?? source.model?.current() ?? modelRoute(events, source.options);
+			const plan = planOperation(operation, events, source.options, route);
+			const options = agentOptions(events, source.options, route);
+			const child = await createVersionAgent(ctx, source.session, childId, plan, options, route, title, targetCwd, operation.action === "fork" ? operation.agentPreset : void 0, childWorkingDirectory);
 			inverses.push(() => child.dispose());
 			if (workspace !== void 0) {
 				await workspace.attachSession(childId);
@@ -1387,7 +1380,7 @@ async function runOperation(ctx, operation) {
 function ownVersionEvent(header, events, inheritedEventCount = 0) {
 	const parent = header.parentSession;
 	const inherited = header.inheritedEventCount ?? header.seedLength ?? inheritedEventCount;
-	let ownEvents = events.filter((event) => event.type === "message-edit/version" && event.seq >= inherited);
+	let ownEvents = events.filter((event) => (event.type === "message-edit/version" || String(event.type) === "plugin:message-edit/version") && event.seq >= inherited);
 	if (ownEvents.length > 1 && parent !== void 0) {
 		const matchingParent = ownEvents.filter((event) => {
 			const data = event.data;
@@ -1740,11 +1733,6 @@ function respondJson(response, status, value) {
 	response.end(JSON.stringify(value));
 }
 async function handleRoute(ctx, request, response) {
-	const rejection = ctx.connection.requestRejection(request);
-	if (rejection !== void 0) {
-		respondJson(response, rejection, { error: rejection === 401 ? "Unauthorized" : "Forbidden" });
-		return;
-	}
 	try {
 		if (request.method === "GET") {
 			respondJson(response, 200, await timeline(ctx, sessionIdOf(new URL(request.url ?? "/message-edit", "http://message-edit.local").searchParams.get("sessionId"))));
@@ -1765,6 +1753,7 @@ async function handleRoute(ctx, request, response) {
 function apply(ctx) {
 	ctx.effect(() => ctx.webServer.register({
 		kind: "exact",
+		auth: "required",
 		path: MESSAGE_EDIT_PATH,
 		handler: (request, response) => handleRoute(ctx, request, response)
 	}), "message-edit: HTTP route");

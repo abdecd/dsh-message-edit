@@ -4,13 +4,14 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import type {} from '@deepseek-ai/dsh-client-connection'
 import type {} from '@deepseek-ai/dsh-api-session-controller/types'
 import type {} from '@deepseek-ai/dsh-host-webserver'
-import { installModelSelection, type Agent, type AgentHandle, type AgentOptions, type AgentSetup, type ModelSelectionRef } from '@deepseek-ai/dsh-agent'
-// import type { PresetBearingSession } from '@deepseek-ai/dsh-agent-presets'
+import { installModelSelection, type Agent, type AgentHandle, type AgentOptions, type AgentSetup, type ModelSelection } from '@deepseek-ai/dsh-agent'
+import { currentSessionMessageProjections } from '@deepseek-ai/dsh-session-format-catalog/message-projections'
+import { foldSurface } from '@deepseek-ai/dsh-session-store'
 import {
-  foldSurface,
   SessionLogOffset,
   type SessionId,
-  type SessionSeq,
+  SessionSeq,
+  buildForkSeed,
   type Session,
   type SessionEvent,
   type SessionEventType,
@@ -88,7 +89,7 @@ export type {
   VersionSummary,
 } from './shared.ts'
 
-declare module '@deepseek-ai/dsh-session' {
+declare module '@deepseek-ai/dsh-session/types' {
   interface SessionEventMap {
     /** Durable branch provenance owned by moeblack/message-edit. */
     'message-edit/version': StoredMessageEditVersionEvent
@@ -591,10 +592,8 @@ function replayBoundary(events: readonly SessionEvent[], turn: ClosedTurn): numb
   const userId = turn.user?.data.id
   if (typeof userId !== 'string') return turn.startSeq - 1
   const pending = events.findLast(event => {
-    if ((event as any).type !== 'agent/inbox/spliced' || event.seq >= turn.startSeq) return false
-    const data = (event as any).data
-    if (data?.target !== 'next-turn' || !Array.isArray(data.inserted)) return false
-    return data.inserted.some((message: any) => message?.id === userId)
+    if (event.type !== 'agent/inbox/spliced' || event.seq >= turn.startSeq) return false
+    return event.data.target === 'next-turn' && event.data.inserted.some(message => message.id === userId)
   })
   return pending?.seq === undefined ? turn.startSeq - 1 : pending.seq - 1
 }
@@ -745,7 +744,7 @@ function editPlan(
   manualTurnItems.push({
     kind: 'assistant',
     assistant: assistantReplacement(event, operation.blockIndex, operation.text),
-    ...(event.data.stream === undefined ? {} : { assistantStream: event.data.stream }),
+    // The original stream describes the unedited answer and cannot be replayed.
   })
 
   return {
@@ -1052,7 +1051,7 @@ function groupForkRowsToTurns(
         turn.items.push({
           kind: 'assistant',
           assistant: unchanged ? source.data.message : { ...source.data.message, content } as AssistantMessage,
-          ...(source.data.stream === undefined ? {} : { assistantStream: source.data.stream }),
+          ...(!unchanged || source.data.stream === undefined ? {} : { assistantStream: source.data.stream }),
           ...(source.data.usage === undefined ? {} : { assistantUsage: source.data.usage }),
           ...(source.data.interrupted === undefined ? {} : { assistantInterrupted: source.data.interrupted }),
         })
@@ -1333,19 +1332,14 @@ function agentOptions(
   }
 }
 
-/** Install a one-agent selection so the first and every preserved follow-up
- * request use the same composer model/effort. */
-function modelSelectionOf(route: ModelRoute | undefined): ModelSelectionRef | undefined {
-  if (route === undefined) return undefined
+/** rc.1 derives the agent's choice from the durable selection projection. */
+function modelSelectionOf(route: ModelRoute): ModelSelection {
   return {
-    current: {
-      provider: route.provider,
-      model: route.model,
-      ...route.reasoningEffort === undefined
-        ? {}
-        : { reasoningEffort: route.reasoningEffort as ReasoningEffortId },
-    },
-    assembled: undefined,
+    provider: route.provider,
+    model: route.model,
+    ...route.reasoningEffort === undefined
+      ? {}
+      : { reasoningEffort: route.reasoningEffort as ReasoningEffortId },
   }
 }
 
@@ -1378,7 +1372,8 @@ function inheritedSeed(source: Session, boundary: number): SessionEvent[] {
   if (boundary < 0 || boundaryEvent === undefined || boundaryEvent.seq !== boundary) {
     throw new Error('分支边界不是连续会话事件。')
   }
-  return events.slice(0, boundary + 1)
+  // Preserve the exact parent cut and close any open step/turn only in the child.
+  return buildForkSeed(events, SessionSeq(boundary))
 }
 
 /** Build seed envelopes locally; Session construction performs canonical validation and freezing. */
@@ -1418,7 +1413,7 @@ function appendSurfaceSeedEvent<T extends SurfaceEventType>(
 
 /** The surface node holding the system prompt, when the seed already has one. */
 function systemHeadSeq(events: SessionEvent[]): SessionSeq | undefined {
-  for (const seq of foldSurface(events).nodes) {
+  for (const seq of foldSurface(events, currentSessionMessageProjections).nodes) {
     const event = events[seq] ?? events.find(candidate => candidate.seq === seq)
     if (event?.type === 'system/message') return seq as SessionSeq
   }
@@ -1585,7 +1580,7 @@ function appendManualTurn(
         }
       }
 
-      const currentSurface = foldSurface(events)
+      const currentSurface = foldSurface(events, currentSessionMessageProjections)
       const headSeq = currentSurface.nodes[0]
       const headEvent = headSeq !== undefined ? (events[headSeq] ?? events.find(e => e.seq === headSeq)) : undefined
       const isSystemHead = headEvent?.type === 'system/message'
@@ -1651,15 +1646,6 @@ function versionSeed(
     if (event.type === 'tool/result' && typeof (event.data as any)?.message?.source?.callId === 'string') {
       emittedResultCallIds.add((event.data as any).message.source.callId)
     }
-  }
-  /* Marked ignorable: harness builds without this plugin must be able to skip the
-     provenance record instead of refusing the whole log (SessionEvent.ignorable). */
-  // Every non-empty source prefix makes this a real forked session. Mark the
-  // exact inherited cut before appending plugin-owned events; otherwise a retry
-  // from a seeded source copies an ancestor's inherited marker into an unseeded
-  // child, which the durable v4 reader correctly rejects.
-  if (plan.boundary >= 0) {
-    appendLogSeedEvent(events, 'session/end-seed', { inherited: true })
   }
   // Permissions are current session state, not part of the selected message
   // range. A rebuilt fork has no inherited prefix, and an earlier retry/edit
@@ -1775,7 +1761,7 @@ async function createVersionAgent(
   childId: SessionId,
   plan: OperationPlan,
   options: AgentOptions,
-  route?: ModelRoute,
+  route: ModelRoute,
   title?: string,
   cwd?: string,
   presetOverride?: string,
@@ -1788,7 +1774,7 @@ async function createVersionAgent(
   // and would hydrate it from that old history. Record the forwarded choice in
   // the child-owned suffix before creation so all selection owners agree,
   // including after reconnect/resume. Keep it after the inherited boundary.
-  if (route !== undefined) appendLogSeedEvent(seed, 'model/selection', route, true)
+  appendLogSeedEvent(seed, 'model/selection', modelSelectionOf(route))
   const inheritedEventCount = plan.boundary >= 0
     ? SessionLogOffset(plan.boundary + 1)
     : undefined
@@ -1801,7 +1787,6 @@ async function createVersionAgent(
   }
   const presets = agentPresetService(ctx)
   const presetId = presetOverride ?? sessionPreset(source)
-  const selection = modelSelectionOf(route)
   let agentPreset: string | undefined
   let setup: AgentSetup | undefined
   if (presetId !== undefined) {
@@ -1813,14 +1798,14 @@ async function createVersionAgent(
     setup = async (agentCtx) => {
       // Install before mounting the preset, matching the normal Agent setup
       // order and ensuring preset request listeners see the selected route.
-      if (selection !== undefined) installModelSelection(agentCtx, selection)
+      installModelSelection(agentCtx)
       await presets.mount?.(agentCtx, resolved)
     }
-  } else if (selection !== undefined) {
-    setup = (agentCtx) => { installModelSelection(agentCtx, selection) }
+  } else {
+    setup = (agentCtx) => { installModelSelection(agentCtx) }
   }
   const childCwd = cwd ?? source.header.cwd
-  /* RC2 Session.append() cannot set the envelope-level ignorable marker on
+  /* Session.append() cannot set the envelope-level ignorable marker on
      plugin-owned events, so construct the complete branch snapshot. A non-empty
      inherited prefix is still a seeded Session: pass the exact cut so the
      persistence reader can distinguish source history from child-owned events. */
@@ -1836,7 +1821,7 @@ async function createVersionAgent(
     },
     agentOptions: options,
     ...setup === undefined ? {} : { setup },
-  } as any)
+  })
   try {
     if (title !== undefined) {
       const titleService = ctx.get('sessionTitle') as { rename?: (session: Session, title: string) => void } | undefined
@@ -1921,15 +1906,18 @@ async function runOperation(ctx: Context, operation: MessageEditOperation): Prom
       const hasCommittedDirectory = events.some(event => event.type === 'working-directory/change')
       const childWorkingDirectory = targetCwd
         ?? (hasCommittedDirectory ? sourceWorkingDirectory(ctx, source.session, events) : undefined)
-      const plan = planOperation(operation, events, source.options, operation.route)
-      const options = agentOptions(events, source.options, operation.route)
+      // rc.1 prefers recorded choices over AgentOptions. Never let an old
+      // selection in the copied prefix override the source's current model.
+      const route = operation.route ?? source.model?.current() ?? modelRoute(events, source.options)
+      const plan = planOperation(operation, events, source.options, route)
+      const options = agentOptions(events, source.options, route)
       const child = await createVersionAgent(
         ctx,
         source.session,
         childId,
         plan,
         options,
-        operation.route,
+        route,
         title,
         targetCwd,
         operation.action === 'fork' ? operation.agentPreset : undefined,
@@ -1971,7 +1959,9 @@ function ownVersionEvent(
   const parent = header.parentSession
   const inherited = (header as any).inheritedEventCount ?? (header as any).seedLength ?? inheritedEventCount
   let ownEvents = events.filter((event): event is SessionEvent<'message-edit/version'> => (
-    event.type === 'message-edit/version' && event.seq >= inherited
+    // v3 → v4 migration namespaces unknown ignorable event types.
+    (event.type === 'message-edit/version' || String(event.type) === 'plugin:message-edit/version')
+      && event.seq >= inherited
   ))
   if (ownEvents.length > 1 && parent !== undefined) {
     const matchingParent = ownEvents.filter(event => {
@@ -2406,12 +2396,6 @@ function respondJson(response: ServerResponse, status: number, value: unknown): 
 }
 
 async function handleRoute(ctx: Context, request: IncomingMessage, response: ServerResponse): Promise<void> {
-  // Raw WebServer routes do not inherit Connection's Host/Origin and cookie gate.
-  const rejection = ctx.connection.requestRejection(request)
-  if (rejection !== undefined) {
-    respondJson(response, rejection, { error: rejection === 401 ? 'Unauthorized' : 'Forbidden' })
-    return
-  }
   try {
     if (request.method === 'GET') {
       const url = new URL(request.url ?? MESSAGE_EDIT_PATH, 'http://message-edit.local')
@@ -2435,6 +2419,7 @@ async function handleRoute(ctx: Context, request: IncomingMessage, response: Ser
 export function apply(ctx: Context): void {
   ctx.effect(() => ctx.webServer.register({
     kind: 'exact',
+    auth: 'required',
     path: MESSAGE_EDIT_PATH,
     handler: (request, response) => handleRoute(ctx, request, response),
   }), 'message-edit: HTTP route')
