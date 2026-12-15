@@ -105,6 +105,72 @@ function DragGripIcon(): ReactNode {
   )
 }
 
+function CopyIcon(): ReactNode {
+  return (
+    <svg
+      width="12"
+      height="12"
+      viewBox="0 0 16 16"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.5"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      style={{ display: 'block', flexShrink: 0 }}
+    >
+      <rect x="5.5" y="5.5" width="8" height="8" rx="1.75" />
+      <path d="M10.5 5.5V4.25A1.75 1.75 0 0 0 8.75 2.5h-4.5A1.75 1.75 0 0 0 2.5 4.25v4.5A1.75 1.75 0 0 0 4.25 10.5H5.5" />
+    </svg>
+  )
+}
+
+function CheckIcon(): ReactNode {
+  return (
+    <svg
+      width="12"
+      height="12"
+      viewBox="0 0 16 16"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.8"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      style={{ display: 'block', flexShrink: 0 }}
+    >
+      <path d="M3.25 8.25 6.25 11.25 12.75 4.25" />
+    </svg>
+  )
+}
+
+/** Copy text using the async Clipboard API, falling back to a temporary selection. */
+async function copyText(text: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard?.writeText !== undefined) {
+      await navigator.clipboard.writeText(text)
+      return true
+    }
+  } catch {
+    // Fall through to the selection-based fallback.
+  }
+  const textarea = document.createElement('textarea')
+  textarea.value = text
+  textarea.setAttribute('readonly', '')
+  textarea.style.position = 'fixed'
+  textarea.style.top = '-9999px'
+  textarea.style.opacity = '0'
+  document.body.appendChild(textarea)
+  textarea.select()
+  try {
+    return document.execCommand('copy')
+  } catch {
+    return false
+  } finally {
+    textarea.remove()
+  }
+}
+
 function addedRow(kind: EditableBlockKind): DraftRow {
   return { key: `new-${crypto.randomUUID()}`, kind, text: '', added: true }
 }
@@ -421,6 +487,8 @@ export function MessageEditTimelineView({
   const [dragOverSection, setDragOverSection] = useState<{ id: string; position: 'top' | 'bottom' } | null>(null)
   const [collapsedSectionIds, setCollapsedSectionIds] = useState<Set<string>>(new Set())
   const [touchDragState, setTouchDragState] = useState<TouchDragState | null>(null)
+  const [copiedSessionId, setCopiedSessionId] = useState(false)
+  const copyResetTimer = useRef<number | null>(null)
   const rootRef = useRef<HTMLDivElement>(null)
   const currentWorkspace = useMemo(
     () => workspaceItems.find(workspace => workspace.sessionIds.includes(sessionId)),
@@ -433,6 +501,28 @@ export function MessageEditTimelineView({
     load()
     return release
   }, [acquire, load])
+
+  useEffect(() => {
+    setCopiedSessionId(false)
+    if (copyResetTimer.current !== null) {
+      window.clearTimeout(copyResetTimer.current)
+      copyResetTimer.current = null
+    }
+  }, [sessionId])
+
+  useEffect(() => () => {
+    if (copyResetTimer.current !== null) window.clearTimeout(copyResetTimer.current)
+  }, [])
+
+  const copySessionId = async (): Promise<void> => {
+    if (!await copyText(sessionId)) return
+    setCopiedSessionId(true)
+    if (copyResetTimer.current !== null) window.clearTimeout(copyResetTimer.current)
+    copyResetTimer.current = window.setTimeout(() => {
+      setCopiedSessionId(false)
+      copyResetTimer.current = null
+    }, 1600)
+  }
 
   const timeline = state.timeline
   const presetItems = timeline?.presets ?? []
@@ -1219,6 +1309,23 @@ export function MessageEditTimelineView({
             在右列自由增删改已落定消息，Fork 按当前内容重建消息历史并生成新版本；可在顶部选择目标工作区。
             以用户消息结尾时，新版本会生成新的助手回复。每次修改与其恢复版本成对记录，原版本保持不变。
           </p>
+          <div className={styles['sessionId']}>
+            <div className={styles['sessionIdHeader']}>
+              <span className={styles['sessionIdLabel']}>当前对话 ID</span>
+              <button
+                type="button"
+                className={styles['copyButton']}
+                data-copied={copiedSessionId || undefined}
+                aria-label={copiedSessionId ? '已复制对话 ID' : '复制对话 ID'}
+                title={copiedSessionId ? '已复制' : '复制对话 ID'}
+                onClick={() => { void copySessionId() }}
+              >
+                {copiedSessionId ? <CheckIcon /> : <CopyIcon />}
+                <span>{copiedSessionId ? '已复制' : '复制'}</span>
+              </button>
+            </div>
+            <code className={styles['sessionIdValue']} title={sessionId}>{sessionId}</code>
+          </div>
         </div>
         <div className={styles['headerActions']}>
           <div className={styles['actionRow']}>
