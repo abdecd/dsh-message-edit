@@ -130,9 +130,25 @@ function replaceTextBlock(content, blockIndex, text) {
 		text
 	} : structuredClone(candidate));
 }
+/** Surface range replaced by one event, when the event shadows earlier surface nodes. */
+function surfaceReplacement(event) {
+	const op = event.surfaceOp;
+	if (typeof op !== "object" || op === null || op.op !== "replace") return void 0;
+	const { startSeq, endSeq } = op;
+	if (typeof startSeq !== "number" || typeof endSeq !== "number") return void 0;
+	return {
+		startSeq,
+		endSeq
+	};
+}
+/** Logical order of a tool result; a replacement occupies the shadowed node's seat. */
+function logicalSurfaceSeq(event) {
+	return event.type === "tool/result" ? surfaceReplacement(event)?.startSeq ?? event.seq : event.seq;
+}
 /** Fold turn brackets; open tails are included so generated nodes appear immediately. */
 function closedTurns(events, includeOpen = true) {
 	const prunedToolResultSeqs = /* @__PURE__ */ new Set();
+	const replacementToolResults = [];
 	for (const event of events) if (event.type === "compaction/prune") {
 		const shadowed = event.data?.shadowedSeqs ?? [];
 		for (const seq of shadowed) prunedToolResultSeqs.add(seq);
@@ -140,6 +156,10 @@ function closedTurns(events, includeOpen = true) {
 	const result = [];
 	let current;
 	for (const event of events) {
+		if (event.type === "tool/result" && surfaceReplacement(event) !== void 0) {
+			replacementToolResults.push(event);
+			continue;
+		}
 		if (event.type === "turn/start") {
 			if (includeOpen && current !== void 0) result.push({
 				...current,
@@ -210,6 +230,12 @@ function closedTurns(events, includeOpen = true) {
 		...current,
 		endSeq: Number.POSITIVE_INFINITY
 	});
+	for (const event of replacementToolResults) {
+		const replacement = surfaceReplacement(event);
+		const owner = result.find((turn) => replacement.startSeq >= turn.startSeq && replacement.startSeq <= turn.endSeq) ?? result.find((turn) => turn.turn === event.data.turn) ?? result[result.length - 1];
+		if (owner !== void 0) owner.events.push(event);
+	}
+	for (const turn of result) turn.events.sort((a, b) => logicalSurfaceSeq(a) - logicalSurfaceSeq(b) || a.seq - b.seq);
 	return result;
 }
 function formatToolResultText(event) {
@@ -990,6 +1016,7 @@ function appendManualTurn(events, manual, emittedCallIds, emittedResultCallIds =
 	const pendingCalls = /* @__PURE__ */ new Set();
 	const closeStep = () => {
 		if (!stepOpen) return;
+		if (pendingCalls.size > 0) throw new Error(`工具调用尚未返回结果（${[...pendingCalls].join(", ")}），无法重建有效的对话历史。`);
 		appendLogSeedEvent(events, "step/end", {
 			turn,
 			step
@@ -1065,7 +1092,7 @@ function appendManualTurn(events, manual, emittedCallIds, emittedResultCallIds =
 		let toolResult = item.toolResult;
 		let callId = toolResult.source.callId;
 		if (emittedResultCallIds.has(callId)) continue;
-		if (stepOpen && !pendingCalls.has(callId) && pendingCalls.size > 0) {
+		if (!emittedCallIds.has(callId) && stepOpen && !pendingCalls.has(callId) && pendingCalls.size > 0) {
 			const inferred = pendingCalls.values().next().value;
 			if (inferred !== void 0) {
 				callId = inferred;

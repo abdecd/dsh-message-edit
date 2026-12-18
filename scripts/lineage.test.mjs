@@ -1615,6 +1615,217 @@ test('timeline and fork handle pruned tool results without duplicating them or c
   assert.equal(seedToolResults.length, 1, 'Only one tool/result event should be emitted in seed')
 })
 
+test('fork keeps later pruned tool results paired with their own calls', async () => {
+  const sourceHeader = { id: 'source-pruned-late-fork', version: 4, createdAt: 1, cwd: '/tmp' }
+  const assistant = (id, step, text, call) => ({
+    type: 'assistant/message',
+    seq: id,
+    time: 10 + id,
+    data: {
+      turn: 1,
+      step,
+      message: {
+        id: `a${id}`,
+        role: 'assistant',
+        content: [
+          { type: 'reasoning', text: `thinking ${step}` },
+          ...(call !== undefined
+            ? [{ type: 'tool-call', id: call.id, name: call.name, arguments: call.arguments }]
+            : [{ type: 'text', text }]),
+        ],
+        source: { kind: 'model', provider: 'test-p', model: 'test-m' },
+      },
+    },
+    surfaceOp: 'append',
+  })
+  const toolResult = (seq, turn, step, callId, text, extra = {}) => ({
+    type: 'tool/result',
+    seq,
+    time: 10 + seq,
+    data: {
+      turn,
+      step,
+      message: {
+        id: `r${seq}`,
+        role: 'tool',
+        source: { kind: 'tool', callId },
+        toolCallId: callId,
+        content: [{ type: 'text', text }],
+        isError: false,
+      },
+    },
+    ...extra,
+  })
+  const sourceEvents = [
+    { type: 'turn/start', seq: 0, time: 10, data: { turn: 1 } },
+    {
+      type: 'user/message', seq: 1, time: 11,
+      data: { id: 'u1', role: 'user', content: [{ type: 'text', text: 'Run both tools' }], source: { kind: 'user' } },
+      surfaceOp: 'append',
+    },
+    { type: 'request/header', seq: 2, time: 12, data: { header: { config: { provider: 'test-p', model: 'test-m' } } } },
+    assistant(3, 1, 'first', { id: 'call_1', name: 'bash', arguments: '{"cmd":"one"}' }),
+    { type: 'tool/call', seq: 4, time: 14, data: { turn: 1, step: 1, callId: 'call_1', name: 'bash', arguments: '{"cmd":"one"}' } },
+    toolResult(5, 1, 1, 'call_1', 'Original output one', { surfaceOp: 'append', sourceEventSeqs: [4] }),
+    { type: 'step/end', seq: 6, time: 16, data: { turn: 1, step: 1 } },
+    { type: 'step/start', seq: 7, time: 17, data: { turn: 1, step: 2 } },
+    assistant(8, 2, 'second', { id: 'call_2', name: 'bash', arguments: '{"cmd":"two"}' }),
+    { type: 'tool/call', seq: 9, time: 19, data: { turn: 1, step: 2, callId: 'call_2', name: 'bash', arguments: '{"cmd":"two"}' } },
+    toolResult(10, 1, 2, 'call_2', 'Original output two', { surfaceOp: 'append', sourceEventSeqs: [9] }),
+    { type: 'step/end', seq: 11, time: 21, data: { turn: 1, step: 2 } },
+    // Replacements are committed after later steps, like compaction/prune at pre-step.
+    {
+      type: 'compaction/prune', seq: 12, time: 22,
+      data: { shadowedRange: { start: 5, end: 5 }, shadowedSeqs: [5], shadowedTokenCount: 40 },
+    },
+    toolResult(13, 1, 1, 'call_1', 'Pruned output one', {
+      surfaceOp: { op: 'replace', startSeq: 5, endSeq: 5 },
+      sourceEventSeqs: [5],
+    }),
+    { type: 'step/start', seq: 14, time: 24, data: { turn: 1, step: 3 } },
+    assistant(15, 3, 'third'),
+    { type: 'step/end', seq: 16, time: 26, data: { turn: 1, step: 3 } },
+    {
+      type: 'compaction/prune', seq: 17, time: 27,
+      data: { shadowedRange: { start: 10, end: 10 }, shadowedSeqs: [10], shadowedTokenCount: 40 },
+    },
+    toolResult(18, 1, 2, 'call_2', 'Pruned output two', {
+      surfaceOp: { op: 'replace', startSeq: 10, endSeq: 10 },
+      sourceEventSeqs: [10],
+    }),
+    { type: 'turn/end', seq: 19, time: 29, data: { turn: 1, reason: { kind: 'completed' } } },
+  ]
+
+  let routeHandler
+  let created
+  const sourceSession = {
+    id: 'source-pruned-late-fork',
+    header: sourceHeader,
+    snapshotEvents: () => sourceEvents,
+  }
+  const sourceAgent = {
+    session: sourceSession,
+    options: { provider: 'test-p', model: 'test-m' },
+    runMaintenance: async fn => fn(sourceAgent),
+  }
+  const childSession = {
+    id: 'child-pruned-late-fork',
+    header: { id: 'child-pruned-late-fork', version: 4, createdAt: 30 },
+    events: [],
+    snapshotEvents() { return this.events },
+  }
+
+  messageEdit.apply({
+    effect: fn => fn(),
+    webServer: { register: entry => { assert.equal(entry.auth, 'required'); routeHandler = entry.handler } },
+    sessionQuery: {
+      traceSession: async () => ({
+        complete: true,
+        root: { header: sourceHeader, live: false, persisted: true },
+        target: { header: sourceHeader, live: false, persisted: true },
+        ancestors: [],
+        descendants: [],
+      }),
+      readSession: async () => ({
+        session: sourceHeader,
+        inheritedEventCount: 0,
+        events: sourceEvents,
+      }),
+    },
+    agents: {
+      get: () => sourceAgent,
+      create: async options => {
+        created = options
+        return {
+          agent: { session: childSession, followup: () => {} },
+          dispose: async () => {},
+        }
+      },
+    },
+    sessions: { get: () => undefined, list: () => [], flush: async () => {} },
+    workspaceRegistry: { list: () => [] },
+    get: () => undefined,
+  })
+
+  const request = (method, url, body) => {
+    const req = {
+      method, url, headers: { host: '127.0.0.1' }, on() {},
+    }
+    if (body !== undefined) {
+      req.on = (event, listener) => {
+        if (event === 'data') listener(Buffer.from(JSON.stringify(body)))
+        if (event === 'end') queueMicrotask(listener)
+      }
+    }
+    return new Promise((resolve, reject) => {
+      let status
+      const res = {
+        writeHead: value => { status = value },
+        end: data => resolve({ status, data: data ? JSON.parse(data) : undefined }),
+      }
+      Promise.resolve(routeHandler(req, res)).catch(reject)
+    })
+  }
+
+  const getRes = await request('GET', '/message-edit?sessionId=source-pruned-late-fork')
+  assert.equal(getRes.status, 200)
+  const rows = getRes.data.messages
+  const order = rows.map(row => `${row.kind}:${row.callId ?? row.text.slice(0, 12)}`)
+  assert.deepEqual(order, [
+    'user:Run both too',
+    'assistant.reasoning:thinking 1',
+    'tool.call:call_1',
+    'tool.result:call_1',
+    'assistant.reasoning:thinking 2',
+    'tool.call:call_2',
+    'tool.result:call_2',
+    'assistant.reasoning:thinking 3',
+    'assistant.response:third',
+  ])
+  assert.equal(rows[3].text, 'Pruned output one')
+  assert.equal(rows[3].eventSeq, 13)
+  assert.equal(rows[6].text, 'Pruned output two')
+  assert.equal(rows[6].eventSeq, 18)
+
+  const forkRows = rows.map(row => ({
+    kind: row.kind,
+    text: row.text,
+    ...row.toolName ? { toolName: row.toolName } : {},
+    ...row.callId ? { callId: row.callId } : {},
+    ...row.sourceEventSeq !== undefined ? { sourceEventSeq: row.sourceEventSeq } : {},
+    ...row.sourceBlockIndex !== undefined ? { sourceBlockIndex: row.sourceBlockIndex } : {},
+  }))
+  const postRes = await request('POST', '/message-edit', {
+    action: 'fork',
+    sessionId: 'source-pruned-late-fork',
+    rows: forkRows,
+  })
+  assert.equal(postRes.status, 200, JSON.stringify(postRes.data))
+  assert.ok(created)
+
+  const pending = new Map()
+  const resultText = new Map()
+  let step = 0
+  for (const event of created.seed) {
+    if (event.type === 'step/start') step = event.data.step
+    if (event.type === 'assistant/message') {
+      for (const block of event.data.message.content) {
+        if (block.type === 'tool-call') pending.set(block.id, step)
+      }
+    } else if (event.type === 'tool/result') {
+      const callId = event.data.message.toolCallId
+      assert.equal(pending.get(callId), event.data.step, `tool/result ${callId} must stay in its own step`)
+      pending.delete(callId)
+      resultText.set(callId, event.data.message.content[0].text)
+    } else if (event.type === 'step/end') {
+      assert.equal(pending.size, 0, `step ${event.data.step} leaves unresolved calls ${[...pending.keys()].join(',')}`)
+    }
+  }
+  assert.equal(pending.size, 0)
+  assert.equal(resultText.get('call_1'), 'Pruned output one')
+  assert.equal(resultText.get('call_2'), 'Pruned output two')
+})
+
 test("compaction checkpoint preserves sourceCommandId across fork and edit to avoid corrupt log", async () => {
   const sourceHeader = { id: "source-cmd-cmp", version: 4, createdAt: 1, cwd: "/tmp" }
   const sourceEvents = [

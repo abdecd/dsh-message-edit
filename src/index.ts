@@ -314,9 +314,24 @@ function replaceTextBlock(content: readonly ContentBlock[], blockIndex: number, 
     : structuredClone(candidate))
 }
 
+/** Surface range replaced by one event, when the event shadows earlier surface nodes. */
+function surfaceReplacement(event: SessionEvent): { startSeq: number; endSeq: number } | undefined {
+  const op = (event as { surfaceOp?: unknown }).surfaceOp
+  if (typeof op !== 'object' || op === null || (op as { op?: unknown }).op !== 'replace') return undefined
+  const { startSeq, endSeq } = op as { startSeq?: unknown; endSeq?: unknown }
+  if (typeof startSeq !== 'number' || typeof endSeq !== 'number') return undefined
+  return { startSeq, endSeq }
+}
+
+/** Logical order of a tool result; a replacement occupies the shadowed node's seat. */
+function logicalSurfaceSeq(event: SessionEvent): number {
+  return event.type === 'tool/result' ? surfaceReplacement(event)?.startSeq ?? event.seq : event.seq
+}
+
 /** Fold turn brackets; open tails are included so generated nodes appear immediately. */
 function closedTurns(events: readonly SessionEvent[], includeOpen = true): ClosedTurn[] {
   const prunedToolResultSeqs = new Set<SessionSeq>()
+  const replacementToolResults: ToolResultEvent[] = []
   for (const event of events) {
     if (event.type === 'compaction/prune') {
       const shadowed = (event.data as any)?.shadowedSeqs ?? []
@@ -327,6 +342,13 @@ function closedTurns(events: readonly SessionEvent[], includeOpen = true): Close
   const result: ClosedTurn[] = []
   let current: Omit<ClosedTurn, 'endSeq'> | undefined
   for (const event of events) {
+    // A replacement tool result is appended at its physical commit point but
+    // belongs to the earlier shadowed surface seat. Defer it until turns are
+    // known so it lands in the right turn and chronological message order.
+    if (event.type === 'tool/result' && surfaceReplacement(event) !== undefined) {
+      replacementToolResults.push(event)
+      continue
+    }
     if (event.type === 'turn/start') {
       if (includeOpen && current !== undefined) {
         result.push({ ...current, endSeq: event.seq - 1 })
@@ -420,6 +442,16 @@ function closedTurns(events: readonly SessionEvent[], includeOpen = true): Close
   if (includeOpen && current !== undefined) {
     result.push({ ...current, endSeq: Number.POSITIVE_INFINITY })
   }
+  for (const event of replacementToolResults) {
+    const replacement = surfaceReplacement(event)!
+    const owner = result.find(turn => replacement.startSeq >= turn.startSeq && replacement.startSeq <= turn.endSeq)
+      ?? result.find(turn => turn.turn === event.data.turn)
+      ?? result[result.length - 1]
+    if (owner !== undefined) owner.events.push(event)
+  }
+  for (const turn of result) {
+    turn.events.sort((a, b) => logicalSurfaceSeq(a) - logicalSurfaceSeq(b) || a.seq - b.seq)
+  }
   return result
 }
 
@@ -451,7 +483,7 @@ function editableMessages(turns: readonly ClosedTurn[]): EditableMessageBlock[] 
 
   const result: EditableMessageBlock[] = []
   for (const turn of turns) {
-    // Process events in exact chronological sequence (by event sequence / time)
+    // Process events in logical surface order (replacements occupy their shadowed seat)
     for (const event of turn.events) {
       if (event.type === 'system/message') {
         const text = event.data.message.content.find(b => b.type === 'text')?.text ?? ''
@@ -1435,6 +1467,9 @@ function appendManualTurn(
 
   const closeStep = (): void => {
     if (!stepOpen) return
+    if (pendingCalls.size > 0) {
+      throw new Error(`工具调用尚未返回结果（${[...pendingCalls].join(', ')}），无法重建有效的对话历史。`)
+    }
     appendLogSeedEvent(events, 'step/end', { turn, step })
     step += 1
     stepOpen = false
@@ -1523,7 +1558,9 @@ function appendManualTurn(
 
       // Backward compatibility for an old/stale browser bundle, which sent
       // neither provenance nor callId: pair results to open calls by draft order.
-      if (stepOpen && !pendingCalls.has(callId) && pendingCalls.size > 0) {
+      // Never remap a known advertised call id; doing so hides ordering bugs and
+      // pairs one call's output with another call's transcript entry.
+      if (!emittedCallIds.has(callId) && stepOpen && !pendingCalls.has(callId) && pendingCalls.size > 0) {
         const inferred = pendingCalls.values().next().value
         if (inferred !== undefined) {
           callId = inferred
