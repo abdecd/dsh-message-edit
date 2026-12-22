@@ -17,14 +17,25 @@
  *   node scripts/repair-session-logs.mjs --apply      # write (backs up originals)
  *   node scripts/repair-session-logs.mjs --root DIR   # scan a different root
  *
+ * The same pass also neutralizes orphan goal-round attribution left by older
+ * row-rebuilt Fork seeds: `user/message` rows copied from the source surface
+ * keep `source.kind = "goal"` while the durable `goal/change` events that
+ * admitted those rounds are absent, which makes strict goal-projection replay
+ * fail with GOAL_STATE_CORRUPT. When a log has goal-round messages and no
+ * `goal/change` events, their source kind is rewritten to the inert
+ * `goal-round` context kind; sequence numbers and the prompt text are intact.
+ *
  * Logs are matched as <root>/<project>/<session>/session[.v3].jsonl[.zstd].
  * Before replacing a file, its original is copied to a backup directory and
- * the replacement is verified to differ from the original ONLY by the
- * inserted marker(s).
+ * the replacement is verified to differ from the original ONLY by these
+ * repairs. With `--apply`, the matching derived projection-cache record is
+ * also moved into the backup directory so the next cold read replays the
+ * repaired log; stop dsh first so a live session cannot write its stale
+ * in-memory projection back over the cleaned cache.
  */
 import { constants, zstdCompressSync, zstdDecompressSync } from 'node:zlib'
-import { copyFileSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
 import { homedir, tmpdir } from 'node:os'
 import { randomUUID } from 'node:crypto'
 
@@ -80,6 +91,38 @@ function scanZstdFrames(buffer) {
 
 const TARGET_TYPE = 'message-edit/version'
 const MARKER = ',"ignorable":true}'
+
+/**
+ * Neutralize orphan goal-round sources left by older row-rebuilt Fork seeds.
+ * @param lines - decoded JSONL lines including the header at index 0.
+ * @returns repaired lines and the rewritten event count, or null when intact.
+ */
+function repairOrphanGoalRounds(lines) {
+  if (lines.length <= 1) return null
+  let hasGoalChange = false
+  const orphanIndices = []
+  for (let i = 1; i < lines.length; i++) {
+    if (!lines[i].trim()) continue
+    let doc
+    try {
+      doc = JSON.parse(lines[i])
+    } catch {
+      return null
+    }
+    if (doc?.type === 'goal/change') hasGoalChange = true
+    if (doc?.type === 'user/message' && doc.data?.source?.kind === 'goal') {
+      orphanIndices.push(i)
+    }
+  }
+  if (hasGoalChange || orphanIndices.length === 0) return null
+  const repaired = [...lines]
+  for (const i of orphanIndices) {
+    const doc = JSON.parse(lines[i])
+    doc.data.source = { ...doc.data.source, kind: 'goal-round' }
+    repaired[i] = JSON.stringify(doc)
+  }
+  return { lines: repaired, count: orphanIndices.length }
+}
 
 function repairSessionTitle(doc) {
   if (doc?.type === 'session/title') {
@@ -205,6 +248,10 @@ const argv = process.argv.slice(2)
 const apply = argv.includes('--apply')
 const rootFlag = argv.indexOf('--root')
 const root = rootFlag !== -1 ? argv[rootFlag + 1] : join(homedir(), '.dsh', 'sessions')
+const projcacheFlag = argv.indexOf('--projcache')
+const projcacheDir = projcacheFlag !== -1
+  ? argv[projcacheFlag + 1]
+  : join(dirname(root), 'storages', 'session_projcache', 'sessions')
 const backupDir = apply ? join(tmpdir(), `dsh-message-edit-repair-${Date.now()}`) : undefined
 
 /** Yield each top-level JSON object span `{...}` on one line as [text, start, end]. */
@@ -326,6 +373,7 @@ function listLogFiles(rootDir) {
 let filesScanned = 0
 let filesChanged = 0
 let eventsMarked = 0
+let cachesCleared = 0
 let skippedLive = 0
 const failures = []
 
@@ -341,6 +389,12 @@ for (const file of listLogFiles(root)) {
       lines = balanceRepair.lines
       removedEvents = balanceRepair.removedCount
     }
+    const goalRepair = repairOrphanGoalRounds(lines)
+    let orphanGoalRounds = 0
+    if (goalRepair) {
+      lines = goalRepair.lines
+      orphanGoalRounds = goalRepair.count
+    }
     const repairedLines = []
     let marked = 0
     for (let i = 0; i < lines.length; i += 1) {
@@ -348,8 +402,12 @@ for (const file of listLogFiles(root)) {
       repairedLines.push(repairedLine)
       marked += count
     }
-    if (marked === 0 && removedEvents === 0 && !frameRepairNeeded) continue
+    if (marked === 0 && removedEvents === 0 && orphanGoalRounds === 0 && !frameRepairNeeded) continue
     const newText = repairedLines.filter(line => line.length > 0).join('\n') + '\n'
+    const headerDoc = lines.length > 0 ? JSON.parse(lines[0]) : undefined
+    const sessionId = typeof headerDoc?.id === 'string' ? headerDoc.id : undefined
+    const cacheFile = sessionId === undefined ? undefined : join(projcacheDir, `${sessionId}.json`)
+    const hasStaleCache = cacheFile !== undefined && existsSync(cacheFile)
     if (apply) {
       // The persistence backend re-resolves the path on every append, so a
       // rename is safe for future writes — but a log that is actively
@@ -377,12 +435,21 @@ for (const file of listLogFiles(root)) {
         continue
       }
       renameSync(tempPath, file)
+      if (cacheFile !== undefined && existsSync(cacheFile)) {
+        copyFileSync(cacheFile, join(backupDir, `${filesScanned}-projcache-${sessionId}.json`))
+        rmSync(cacheFile)
+        cachesCleared += 1
+      }
+    } else if (hasStaleCache) {
+      cachesCleared += 1
     }
     filesChanged += 1
     eventsMarked += marked
     const frameNote = frameRepairNeeded ? ' and restored header frame boundary' : ''
     const balanceNote = removedEvents > 0 ? ` and removed ${removedEvents} duplicate/orphan tool event(s)` : ''
-    console.log(`${apply ? 'repaired' : 'would repair'} ${file} (+${marked} marker${marked === 1 ? '' : 's'}${frameNote}${balanceNote})`)
+    const goalNote = orphanGoalRounds > 0 ? ` and neutralized ${orphanGoalRounds} orphan goal round(s)` : ''
+    const cacheNote = hasStaleCache ? ' and cleared projection cache' : ''
+    console.log(`${apply ? 'repaired' : 'would repair'} ${file} (+${marked} marker${marked === 1 ? '' : 's'}${frameNote}${balanceNote}${goalNote}${cacheNote})`)
   } catch (error) {
     failures.push({ file, error: String(error?.message ?? error) })
     console.error(`FAILED ${file}: ${String(error?.message ?? error)}`)
@@ -391,6 +458,7 @@ for (const file of listLogFiles(root)) {
 
 console.log(`\nscanned ${filesScanned} log(s) under ${root}`)
 console.log(`${apply ? 'repaired' : 'would repair'} ${filesChanged} file(s), ${eventsMarked} event(s) of type ${TARGET_TYPE}`)
+if (cachesCleared > 0) console.log(`${apply ? 'cleared' : 'would clear'} ${cachesCleared} projection-cache record(s)`)
 if (skippedLive > 0) console.log(`${skippedLive} file(s) skipped (changed while repairing — likely live sessions; rerun later)`)
 if (backupDir !== undefined) console.log(`originals backed up to ${backupDir}`)
 if (!apply) console.log('dry run only — rerun with --apply to write')

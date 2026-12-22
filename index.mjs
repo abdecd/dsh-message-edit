@@ -560,6 +560,26 @@ function sourceEvent(row, events) {
 	if (indexed?.seq === row.sourceEventSeq) return indexed;
 	return events.find((event) => event.seq === row.sourceEventSeq);
 }
+/**
+* Copy one source user message into a row-rebuilt branch seed.
+*
+* Goal-round attribution is admitted only against the durable `goal/change`
+* events that recorded each round. A rebuilt Fork has no inherited prefix and
+* carries visible rows only, so those lifecycle events are absent. Keep the
+* prompt as inert context instead of forging a goal round the new session
+* never admitted, which would fail strict goal-projection replay.
+*/
+function branchUserMessage(message) {
+	const source = message.source;
+	if (source.kind !== "goal") return message;
+	return {
+		...message,
+		source: {
+			...source,
+			kind: "goal-round"
+		}
+	};
+}
 function sourceUserMessage(row, events, expectedSource) {
 	const event = sourceEvent(row, events);
 	if (event?.type !== "user/message") return void 0;
@@ -568,14 +588,14 @@ function sourceUserMessage(row, events, expectedSource) {
 	const index = row.sourceBlockIndex;
 	const block = index === void 0 ? void 0 : event.data.content[index];
 	if (block?.type !== "text") return void 0;
-	if (block.text === row.text) return event.data;
-	return {
+	if (block.text === row.text) return branchUserMessage(event.data);
+	return branchUserMessage({
 		...event.data,
 		content: event.data.content.map((candidate, at) => at === index ? {
 			...candidate,
 			text: row.text
 		} : candidate)
-	};
+	});
 }
 function routedConfig(base, route) {
 	const { reasoningEffort: _historicalEffort, ...withoutHistoricalEffort } = base;
